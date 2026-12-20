@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { runPreFlightAgent, isAfterCutoffOrWeekend } from './preFlightAgent.ts';
+import { runPreFlightAgent, isAfterCutoffOrWeekend, type IdentityVerificationStatus } from './preFlightAgent.ts';
 import { routeHybridCare } from './hybridCareRouter.ts';
 import { calculateReliabilityScore, isSlaTimedOut, selectFailoverPharmacy } from './pharmacyFailover.ts';
 import { monitorDTrustHandoff } from './dTrustHandoffMonitor.ts';
@@ -109,4 +109,145 @@ test('D-Trust e-prescription handoff detects stuck pharmacy delivery', () => {
   });
   assert.equal(stuck.status, 'HANDOFF_STUCK_ALERT');
   assert.equal(stuck.escalation?.slackChannel, '#ops-dtrust-handoff');
+});
+
+test('Identity safety: missing documentBlurScore is not treated as passing', () => {
+  const res = runPreFlightAgent({
+    ticketId: 'ID-MISSING-BLUR',
+    type: 'IDENTITY_VERIFICATION',
+    customerMessage: 'Uploaded passport',
+    identityVerificationStatus: 'VERIFIED',
+    nowIso: '2026-12-20T10:00:00.000Z',
+  });
+  assert.equal(res.route, 'INSTANT_USER_FEEDBACK');
+  assert.match(res.userReply, /could not confirm your document quality checks passed/i);
+  assert.equal(res.processedAt, '2026-12-20T10:00:00.000Z');
+});
+
+test('Identity safety: NaN documentBlurScore is rejected', () => {
+  const res = runPreFlightAgent({
+    ticketId: 'ID-NAN-BLUR',
+    type: 'IDENTITY_VERIFICATION',
+    customerMessage: 'Uploaded ID',
+    documentBlurScore: Number.NaN,
+  });
+  assert.equal(res.route, 'INSTANT_USER_FEEDBACK');
+  assert.match(res.userReply, /could not confirm your document quality checks passed/i);
+});
+
+test('Identity safety: negative documentBlurScore (-1) is rejected', () => {
+  const res = runPreFlightAgent({
+    ticketId: 'ID-NEG-BLUR',
+    type: 'IDENTITY_VERIFICATION',
+    customerMessage: 'Uploaded ID',
+    documentBlurScore: -1,
+  });
+  assert.equal(res.route, 'INSTANT_USER_FEEDBACK');
+  assert.match(res.userReply, /could not confirm your document quality checks passed/i);
+});
+
+test('Identity safety: out-of-range documentBlurScore (1.5) is rejected', () => {
+  const res = runPreFlightAgent({
+    ticketId: 'ID-HIGH-BLUR',
+    type: 'IDENTITY_VERIFICATION',
+    customerMessage: 'Uploaded ID',
+    documentBlurScore: 1.5,
+  });
+  assert.equal(res.route, 'INSTANT_USER_FEEDBACK');
+  assert.match(res.userReply, /could not confirm your document quality checks passed/i);
+});
+
+test('Identity safety: missing required document fields trigger correction flow', () => {
+  const res = runPreFlightAgent({
+    ticketId: 'ID-MISSING-FIELDS',
+    type: 'IDENTITY_VERIFICATION',
+    customerMessage: 'Uploaded ID',
+    documentBlurScore: 0.2,
+    missingFields: ['expiryDate'],
+  });
+  assert.equal(res.route, 'INSTANT_USER_FEEDBACK');
+  assert.match(res.userReply, /expiryDate/);
+});
+
+test('Identity safety: duplicate account with invalid quality does not claim checks passed', () => {
+  const res = runPreFlightAgent({
+    ticketId: 'ID-DUP-BAD-QUALITY',
+    type: 'IDENTITY_VERIFICATION',
+    customerMessage: 'Uploaded ID',
+    documentBlurScore: Number.POSITIVE_INFINITY,
+    isDuplicateAccount: true,
+  });
+  assert.equal(res.route, 'INSTANT_USER_FEEDBACK');
+  assert.doesNotMatch(res.userReply, /passed quality checks/i);
+});
+
+test('Identity safety: missing verification status routes to human review', () => {
+  const res = runPreFlightAgent({
+    ticketId: 'ID-NO-STATUS',
+    type: 'IDENTITY_VERIFICATION',
+    customerMessage: 'Clear ID',
+    documentBlurScore: 0.1,
+  });
+  assert.equal(res.route, 'HUMAN_REVIEW_SLACK_JIRA');
+  assert.match(res.userReply, /not complete/i);
+});
+
+test('Identity safety: NOT_VERIFIED is not treated as verified', () => {
+  const res = runPreFlightAgent({
+    ticketId: 'ID-NOT-VERIFIED',
+    type: 'IDENTITY_VERIFICATION',
+    customerMessage: 'Clear ID',
+    documentBlurScore: 0.1,
+    identityVerificationStatus: 'NOT_VERIFIED',
+  });
+  assert.equal(res.route, 'HUMAN_REVIEW_SLACK_JIRA');
+  assert.match(res.userReply, /not complete/i);
+});
+
+test('Identity safety: PENDING_REVIEW routes to human review', () => {
+  const res = runPreFlightAgent({
+    ticketId: 'ID-PENDING',
+    type: 'IDENTITY_VERIFICATION',
+    customerMessage: 'Clear ID',
+    documentBlurScore: 0.1,
+    identityVerificationStatus: 'PENDING_REVIEW',
+  });
+  assert.equal(res.route, 'HUMAN_REVIEW_SLACK_JIRA');
+  assert.match(res.userReply, /pending review/i);
+});
+
+test('Identity safety: SERVICE_UNAVAILABLE routes to human review', () => {
+  const res = runPreFlightAgent({
+    ticketId: 'ID-UNAVAILABLE',
+    type: 'IDENTITY_VERIFICATION',
+    customerMessage: 'Clear ID',
+    documentBlurScore: 0.1,
+    identityVerificationStatus: 'SERVICE_UNAVAILABLE',
+  });
+  assert.equal(res.route, 'HUMAN_REVIEW_SLACK_JIRA');
+  assert.match(res.userReply, /currently unavailable/i);
+});
+
+test('Identity safety: unknown runtime status is rejected safely', () => {
+  const res = runPreFlightAgent({
+    ticketId: 'ID-UNKNOWN-STATUS',
+    type: 'IDENTITY_VERIFICATION',
+    customerMessage: 'Clear ID',
+    documentBlurScore: 0.1,
+    identityVerificationStatus: 'BOGUS_STATUS' as unknown as IdentityVerificationStatus,
+  });
+  assert.equal(res.route, 'HUMAN_REVIEW_SLACK_JIRA');
+  assert.match(res.summaryForOps, /UNKNOWN/);
+});
+
+test('Identity safety: explicit VERIFIED with valid quality records VERIFIED', () => {
+  const res = runPreFlightAgent({
+    ticketId: 'ID-VERIFIED',
+    type: 'IDENTITY_VERIFICATION',
+    customerMessage: 'Clear ID',
+    documentBlurScore: 0.1,
+    identityVerificationStatus: 'VERIFIED',
+  });
+  assert.equal(res.route, 'INSTANT_USER_FEEDBACK');
+  assert.match(res.userReply, /VERIFIED/);
 });
