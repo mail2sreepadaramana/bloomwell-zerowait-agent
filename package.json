@@ -1,13 +1,13 @@
 {
   "name": "bloomwell-zerowait-agent",
   "version": "1.0.0",
-  "description": "",
-  "main": "index.js",
+  "description": "Zero-dependency TypeScript (Node.js 24) prototype for instant identity verification pre-flight checks, refund triage, and DSGVO/GDPR-first PII redaction.",
+  "main": "preFlightAgent.ts",
+  "type": "module",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "start": "node preFlightAgent.ts",
+    "test": "node preFlightAgent.ts"
   },
-  "keywords": [],
-  "author": "",
-  "license": "ISC",
-  "type": "module"
+  "author": "Ramana Chary Sreepada <sripada.ramanachary@gmail.com>",
+  "license": "MIT"
 }
