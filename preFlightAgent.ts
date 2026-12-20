@@ -17,12 +17,12 @@ export interface IncomingTicket {
   ticketId: string;
   type: RequestType;
   customerMessage: string;
-  documentBlurScore?: number; // 0.0 (sharp) to 1.0 (very blurry)
+  documentBlurScore?: number;
   missingFields?: string[];
   orderDispatched?: boolean;
   amountEur?: number;
   isDuplicateAccount?: boolean;
-  orderTimestampIso?: string; // for 2 PM CET cutoff & weekend SLA check
+  orderTimestampIso?: string;
   shippingTier?: 'STANDARD' | 'DHL_EXPRESS';
   paymentReferenceMismatch?: boolean;
 }
@@ -41,14 +41,24 @@ export interface AgentDecision {
 
 export function isAfterCutoffOrWeekend(isoTimestamp: string): { delayed: boolean; reason?: string } {
   const date = new Date(isoTimestamp);
-  const day = date.getUTCDay(); // 0 = Sun, 6 = Sat
-  const hourUtc = date.getUTCHours(); // ~13:00 UTC = 14:00 CET
 
-  if (day === 0 || day === 6) {
-    return { delayed: true, reason: 'Weekend order — pharmacy processing resumes Monday' };
+  const berlinParts = new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Europe/Berlin',
+    weekday: 'short',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  }).formatToParts(date);
+
+  const weekday = berlinParts.find((p) => p.type === 'weekday')?.value ?? '';
+  const hour = Number(berlinParts.find((p) => p.type === 'hour')?.value ?? '0');
+  const minute = Number(berlinParts.find((p) => p.type === 'minute')?.value ?? '0');
+
+  if (weekday === 'Sat' || weekday === 'Sun') {
+    return { delayed: true, reason: 'Weekend order (Europe/Berlin) — pharmacy processing resumes Monday' };
   }
-  if (hourUtc >= 13) {
-    return { delayed: true, reason: 'Order placed after 2:00 PM CET pharmacy cutoff' };
+  if (hour > 14 || (hour === 14 && minute > 0)) {
+    return { delayed: true, reason: 'Order placed after 14:00 Europe/Berlin (CET/CEST) pharmacy cutoff' };
   }
   return { delayed: false };
 }
@@ -57,7 +67,6 @@ export function runPreFlightAgent(ticket: IncomingTicket): AgentDecision {
   const { maskedText, redactedTypes } = maskPII(ticket.customerMessage);
   const now = new Date().toISOString();
 
-  // Case 1: Identity verification pre-flight check
   if (ticket.type === 'IDENTITY_VERIFICATION') {
     const issues: string[] = [];
     if ((ticket.documentBlurScore ?? 0) > 0.6) {
@@ -94,7 +103,6 @@ export function runPreFlightAgent(ticket: IncomingTicket): AgentDecision {
     }
   }
 
-  // Case 2: Proactive DHL Express SLA / 2 PM Cutoff & Weekend Detection
   if (ticket.type === 'EXPRESS_SLA_CHECK' && ticket.shippingTier === 'DHL_EXPRESS' && ticket.orderTimestampIso) {
     const check = isAfterCutoffOrWeekend(ticket.orderTimestampIso);
     if (check.delayed) {
@@ -110,7 +118,6 @@ export function runPreFlightAgent(ticket: IncomingTicket): AgentDecision {
     }
   }
 
-  // Case 3: Wrong payment reference triage
   if (ticket.type === 'WRONG_PAYMENT' || ticket.paymentReferenceMismatch) {
     return {
       ticketId: ticket.ticketId,
@@ -125,7 +132,6 @@ export function runPreFlightAgent(ticket: IncomingTicket): AgentDecision {
     };
   }
 
-  // Case 4: Refund / cancellation triage
   if (ticket.type === 'REFUND_REQUEST') {
     const amount = ticket.amountEur ?? 0;
 
@@ -167,7 +173,6 @@ export function runPreFlightAgent(ticket: IncomingTicket): AgentDecision {
   };
 }
 
-// --- Demo Scenarios when executed directly ---
 if (import.meta.url === `file://${process.argv[1].replace(/\\/g, '/')}`) {
   const sampleTickets: IncomingTicket[] = [
     {

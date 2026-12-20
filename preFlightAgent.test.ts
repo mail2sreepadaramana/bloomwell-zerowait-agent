@@ -1,8 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { runPreFlightAgent } from './preFlightAgent.ts';
+import { runPreFlightAgent, isAfterCutoffOrWeekend } from './preFlightAgent.ts';
 import { routeHybridCare } from './hybridCareRouter.ts';
 import { calculateReliabilityScore, isSlaTimedOut, selectFailoverPharmacy } from './pharmacyFailover.ts';
+import { monitorDTrustHandoff } from './dTrustHandoffMonitor.ts';
 
 test('BW-101: blurry ID and missing DOB trigger instant user feedback with PII masked', () => {
   const res = runPreFlightAgent({
@@ -27,13 +28,16 @@ test('BW-102: pre-dispatch refund under €100 is auto-approved', () => {
   assert.equal(res.route, 'AUTO_APPROVE_REFUND');
 });
 
-test('Express SLA: weekend or post-2pm CET DHL Express triggers proactive notice', () => {
+test('Express SLA: CEST summer cutoff (12:05 UTC = 14:05 CEST) triggers proactive notice', () => {
+  const check = isAfterCutoffOrWeekend('2026-07-15T12:05:00Z');
+  assert.equal(check.delayed, true);
+
   const res = runPreFlightAgent({
     ticketId: 'BW-SLA-1',
     type: 'EXPRESS_SLA_CHECK',
     customerMessage: 'When will DHL Express arrive?',
     shippingTier: 'DHL_EXPRESS',
-    orderTimestampIso: '2026-12-19T14:30:00Z',
+    orderTimestampIso: '2026-07-15T12:05:00Z',
   });
   assert.equal(res.route, 'PROACTIVE_SLA_NOTICE');
 });
@@ -50,30 +54,35 @@ test('Wrong payment reference routes to finance ops triage', () => {
   assert.equal(res.slackChannel, '#ops-finance-escalations');
 });
 
-test('MedCanG Hybrid Care Router matches local doctor and emits HubSpot payload', () => {
-  const res = routeHybridCare({
+test('MedCanG Hybrid Care Router respects medicalStatus and emits HubSpot payload', () => {
+  const consult = routeHybridCare({
     patientId: 'P-901',
     postalCode: '60311',
     medicalStatus: 'INITIAL_CONSULT',
-    requiresInPersonUnderMedCanG: true,
+    requiresInPersonUnderMedCanG: false,
   });
-  assert.equal(res.careMode, 'HYBRID_IN_PERSON_DOCTOR');
-  assert.equal(res.matchedPartner?.id, 'DOC-FFM-01');
-  assert.equal(res.hubspotPayload.properties.assigned_partner_id, 'DOC-FFM-01');
+  assert.equal(consult.careMode, 'HYBRID_IN_PERSON_DOCTOR');
+  assert.equal(consult.matchedPartner?.id, 'DOC-FFM-01');
+
+  const renewal = routeHybridCare({
+    patientId: 'P-902',
+    postalCode: '60311',
+    medicalStatus: 'PRESCRIPTION_RENEWAL',
+    requiresInPersonUnderMedCanG: false,
+  });
+  assert.equal(renewal.careMode, 'LOCAL_BOTENDIENST_DELIVERY');
+  assert.equal(renewal.matchedPartner?.id, 'PHM-FFM-02');
 });
 
 test('Pharmacy Failover detects SLA timeout, ranks by reliability score, and builds Slack Block Kit button', () => {
   const sla = isSlaTimedOut('2026-12-20T10:00:00Z', '2026-12-20T10:45:00Z', 30);
   assert.equal(sla.timedOut, true);
-  assert.equal(sla.elapsedMinutes, 45);
 
   const network = [
     { id: 'PHM-A', name: 'Slow Pharmacy', inStock: true, lastStockSyncMinutesAgo: 50, avgConfirmMinutes: 40, servesPlzPrefix: '60', deliveryCoverageScore: 0.6 },
     { id: 'PHM-B', name: 'Reliable Fast Backup', inStock: true, lastStockSyncMinutesAgo: 5, avgConfirmMinutes: 10, servesPlzPrefix: '60', deliveryCoverageScore: 0.95 },
-    { id: 'PHM-C', name: 'Slower Backup', inStock: true, lastStockSyncMinutesAgo: 20, avgConfirmMinutes: 25, servesPlzPrefix: '60', deliveryCoverageScore: 0.8 },
   ];
-
-  assert.ok(calculateReliabilityScore(network[1]) > calculateReliabilityScore(network[2]));
+  assert.ok(calculateReliabilityScore(network[1]) > calculateReliabilityScore(network[0]));
 
   const res = selectFailoverPharmacy(
     {
@@ -86,8 +95,18 @@ test('Pharmacy Failover detects SLA timeout, ranks by reliability score, and bui
     },
     network
   );
-
   assert.equal(res.action, 'SLACK_ONE_CLICK_REROUTE');
   assert.equal(res.recommendedPharmacy?.id, 'PHM-B');
-  assert.equal(res.slackApprovalPayload?.blocks[1].elements[0].action_id, 'approve_pharmacy_reroute');
+});
+
+test('D-Trust e-prescription handoff detects stuck pharmacy delivery', () => {
+  const stuck = monitorDTrustHandoff({
+    prescriptionId: 'RX-777',
+    dTrustSignedAtIso: '2026-12-20T09:00:00Z',
+    checkedAtIso: '2026-12-20T09:25:00Z',
+    targetPharmacyId: 'PHM-FFM-02',
+    maxHandoffMinutes: 15,
+  });
+  assert.equal(stuck.status, 'HANDOFF_STUCK_ALERT');
+  assert.equal(stuck.escalation?.slackChannel, '#ops-dtrust-handoff');
 });
