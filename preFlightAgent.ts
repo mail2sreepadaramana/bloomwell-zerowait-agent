@@ -1,9 +1,19 @@
 import { maskPII } from './piiMasker.ts';
 
-type RequestType = 'IDENTITY_VERIFICATION' | 'REFUND_REQUEST';
-type ActionRoute = 'INSTANT_USER_FEEDBACK' | 'AUTO_APPROVE_REFUND' | 'HUMAN_REVIEW_SLACK_JIRA';
+export type RequestType =
+  | 'IDENTITY_VERIFICATION'
+  | 'REFUND_REQUEST'
+  | 'EXPRESS_SLA_CHECK'
+  | 'WRONG_PAYMENT';
 
-interface IncomingTicket {
+export type ActionRoute =
+  | 'INSTANT_USER_FEEDBACK'
+  | 'AUTO_APPROVE_REFUND'
+  | 'HUMAN_REVIEW_SLACK_JIRA'
+  | 'PROACTIVE_SLA_NOTICE'
+  | 'FINANCE_OPS_TRIAGE';
+
+export interface IncomingTicket {
   ticketId: string;
   type: RequestType;
   customerMessage: string;
@@ -12,9 +22,12 @@ interface IncomingTicket {
   orderDispatched?: boolean;
   amountEur?: number;
   isDuplicateAccount?: boolean;
+  orderTimestampIso?: string; // for 2 PM CET cutoff & weekend SLA check
+  shippingTier?: 'STANDARD' | 'DHL_EXPRESS';
+  paymentReferenceMismatch?: boolean;
 }
 
-interface AgentDecision {
+export interface AgentDecision {
   ticketId: string;
   route: ActionRoute;
   confidence: number;
@@ -26,11 +39,25 @@ interface AgentDecision {
   processedAt: string;
 }
 
-function runPreFlightAgent(ticket: IncomingTicket): AgentDecision {
+export function isAfterCutoffOrWeekend(isoTimestamp: string): { delayed: boolean; reason?: string } {
+  const date = new Date(isoTimestamp);
+  const day = date.getUTCDay(); // 0 = Sun, 6 = Sat
+  const hourUtc = date.getUTCHours(); // ~13:00 UTC = 14:00 CET
+
+  if (day === 0 || day === 6) {
+    return { delayed: true, reason: 'Weekend order — pharmacy processing resumes Monday' };
+  }
+  if (hourUtc >= 13) {
+    return { delayed: true, reason: 'Order placed after 2:00 PM CET pharmacy cutoff' };
+  }
+  return { delayed: false };
+}
+
+export function runPreFlightAgent(ticket: IncomingTicket): AgentDecision {
   const { maskedText, redactedTypes } = maskPII(ticket.customerMessage);
   const now = new Date().toISOString();
 
-  // Case 1: Identity verification pre-flight check (fixes 7-day verification delay)
+  // Case 1: Identity verification pre-flight check
   if (ticket.type === 'IDENTITY_VERIFICATION') {
     const issues: string[] = [];
     if ((ticket.documentBlurScore ?? 0) > 0.6) {
@@ -67,11 +94,41 @@ function runPreFlightAgent(ticket: IncomingTicket): AgentDecision {
     }
   }
 
-  // Case 2: Refund / cancellation triage
+  // Case 2: Proactive DHL Express SLA / 2 PM Cutoff & Weekend Detection
+  if (ticket.type === 'EXPRESS_SLA_CHECK' && ticket.shippingTier === 'DHL_EXPRESS' && ticket.orderTimestampIso) {
+    const check = isAfterCutoffOrWeekend(ticket.orderTimestampIso);
+    if (check.delayed) {
+      return {
+        ticketId: ticket.ticketId,
+        route: 'PROACTIVE_SLA_NOTICE',
+        confidence: 0.94,
+        summaryForOps: `Proactive SLA notice sent (${check.reason}). Context: "${maskedText}"`,
+        redactedPII: redactedTypes,
+        userReply: `Heads up: ${check.reason}. Your DHL Express shipment will be dispatched on the next business day.`,
+        processedAt: now,
+      };
+    }
+  }
+
+  // Case 3: Wrong payment reference triage
+  if (ticket.type === 'WRONG_PAYMENT' || ticket.paymentReferenceMismatch) {
+    return {
+      ticketId: ticket.ticketId,
+      route: 'FINANCE_OPS_TRIAGE',
+      confidence: 0.91,
+      summaryForOps: `Payment reference mismatch detected (€${ticket.amountEur ?? 0}). Routed to finance queue. Context: "${maskedText}"`,
+      redactedPII: redactedTypes,
+      userReply: 'We flagged a payment reference mismatch and prioritized it with our finance team so your order is not delayed.',
+      slackChannel: '#ops-finance-escalations',
+      jiraPriority: 'High',
+      processedAt: now,
+    };
+  }
+
+  // Case 4: Refund / cancellation triage
   if (ticket.type === 'REFUND_REQUEST') {
     const amount = ticket.amountEur ?? 0;
 
-    // Simple safe refund: not dispatched & under €100
     if (ticket.orderDispatched === false && amount > 0 && amount <= 100) {
       return {
         ticketId: ticket.ticketId,
@@ -84,7 +141,6 @@ function runPreFlightAgent(ticket: IncomingTicket): AgentDecision {
       };
     }
 
-    // Complex / high-value / already dispatched -> human review with masked PII
     return {
       ticketId: ticket.ticketId,
       route: 'HUMAN_REVIEW_SLACK_JIRA',
@@ -111,31 +167,32 @@ function runPreFlightAgent(ticket: IncomingTicket): AgentDecision {
   };
 }
 
-// --- Demo Scenarios inspired by Bloomwell operational bottlenecks ---
-const sampleTickets: IncomingTicket[] = [
-  {
-    ticketId: 'BW-101',
-    type: 'IDENTITY_VERIFICATION',
-    customerMessage: 'Uploaded my Ausweis T220001293, contact me at max.mueller@example.de or +49 170 1234567.',
-    documentBlurScore: 0.82,
-    missingFields: ['date_of_birth'],
-  },
-  {
-    ticketId: 'BW-102',
-    type: 'REFUND_REQUEST',
-    customerMessage: 'Please cancel my order, not shipped yet. Email: anna@example.de',
-    orderDispatched: false,
-    amountEur: 79.5,
-  },
-  {
-    ticketId: 'BW-103',
-    type: 'REFUND_REQUEST',
-    customerMessage: 'Order delayed 9 days! Refund to IBAN DE89 3704 0044 0532 0130 00. Phone: +49 151 98765432, ID: Pass C01X00T47.',
-    orderDispatched: true,
-    amountEur: 210,
-  },
-];
+// --- Demo Scenarios when executed directly ---
+if (import.meta.url === `file://${process.argv[1].replace(/\\/g, '/')}`) {
+  const sampleTickets: IncomingTicket[] = [
+    {
+      ticketId: 'BW-101',
+      type: 'IDENTITY_VERIFICATION',
+      customerMessage: 'Uploaded my Ausweis T220001293, contact me at max.mueller@example.de or +49 170 1234567.',
+      documentBlurScore: 0.82,
+      missingFields: ['date_of_birth'],
+    },
+    {
+      ticketId: 'BW-102',
+      type: 'REFUND_REQUEST',
+      customerMessage: 'Please cancel my order, not shipped yet. Email: anna@example.de',
+      orderDispatched: false,
+      amountEur: 79.5,
+    },
+    {
+      ticketId: 'BW-103',
+      type: 'REFUND_REQUEST',
+      customerMessage: 'Order delayed 9 days! Refund to IBAN DE89 3704 0044 0532 0130 00. Phone: +49 151 98765432, ID: Pass C01X00T47.',
+      orderDispatched: true,
+      amountEur: 210,
+    },
+  ];
 
-console.log('=== Zero-Wait Verification & Refund Pre-Flight Agent (Demo Output) ===\n');
-const results = sampleTickets.map(runPreFlightAgent);
-console.log(JSON.stringify(results, null, 2));
+  console.log('=== Zero-Wait Verification & Refund Pre-Flight Agent (Demo Output) ===\n');
+  console.log(JSON.stringify(sampleTickets.map(runPreFlightAgent), null, 2));
+}

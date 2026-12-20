@@ -1,12 +1,12 @@
 {
   "name": "bloomwell-zerowait-agent",
-  "version": "1.0.0",
-  "description": "Zero-dependency TypeScript (Node.js 24) prototype for instant identity verification pre-flight checks, refund triage, and DSGVO/GDPR-first PII redaction.",
+  "version": "1.1.0",
+  "description": "Zero-dependency TypeScript (Node.js 24) prototype covering MedCanG hybrid routing, zero-wait verification/refund pre-flight checks, pharmacy failover, and DSGVO/GDPR PII redaction.",
   "main": "preFlightAgent.ts",
   "type": "module",
   "scripts": {
     "start": "node preFlightAgent.ts",
-    "test": "node preFlightAgent.ts"
+    "test": "node --test preFlightAgent.test.ts"
   },
   "author": "Ramana Chary Sreepada <sripada.ramanachary@gmail.com>",
   "license": "MIT"
