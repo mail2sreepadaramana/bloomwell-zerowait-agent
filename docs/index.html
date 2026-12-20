@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Bloomwell Zero-Wait Ops Demo</title>
+  <style>
+    body { font-family: system-ui, sans-serif; margin: 24px; background: #0f172a; color: #e2e8f0; }
+    .wrap { max-width: 960px; margin: 0 auto; }
+    .card { background: #1e293b; border: 1px solid #334155; border-radius: 10px; padding: 18px; margin-bottom: 16px; }
+    .row { display: flex; gap: 12px; flex-wrap: wrap; align-items: center; }
+    select, button { padding: 8px 12px; border-radius: 6px; border: 1px solid #475569; background: #0f172a; color: #f8fafc; }
+    button { background: #2563eb; border-color: #2563eb; cursor: pointer; font-weight: 600; }
+    pre { background: #020617; padding: 14px; border-radius: 8px; overflow: auto; font-size: 13px; }
+    .badge { display: inline-block; padding: 3px 8px; border-radius: 999px; background: #14532d; color: #86efac; font-size: 12px; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <h1>Bloomwell Zero-Wait Ops Demo</h1>
+    <p><span class="badge">Public Live Demo — No Sign-In</span> Zero-dependency verification & MedCanG routing preview for <code>bloomwell-zerowait-agent</code>.</p>
+
+    <div class="card">
+      <div class="row">
+        <label>PLZ:
+          <select id="plz">
+            <option value="20095">20095 (Hamburg)</option>
+            <option value="60311">60311 (Frankfurt)</option>
+            <option value="10115">10115 (Berlin)</option>
+          </select>
+        </label>
+        <label>Medical Status:
+          <select id="status">
+            <option value="INITIAL_CONSULT">INITIAL_CONSULT</option>
+            <option value="FOLLOW_UP">FOLLOW_UP</option>
+            <option value="PRESCRIPTION_RENEWAL">PRESCRIPTION_RENEWAL</option>
+          </select>
+        </label>
+        <label>Raw Note:
+          <select id="note">
+            <option value="ID D123456789, tel +49 170 1234567, refund check">ID + Phone + Refund</option>
+            <option value="Wrong payment IBAN DE89370400440532013000">Wrong Payment</option>
+          </select>
+        </label>
+        <button id="run">Run Simulation</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <h3>DSGVO Redaction & Routing Output</h3>
+      <pre id="out"></pre>
+    </div>
+
+    <div class="card">
+      <h3>Session Audit Log</h3>
+      <pre id="log"></pre>
+    </div>
+  </div>
+
+  <script>
+    const partners = {
+      "60": { id: "DOC-FFM-01", name: "Partner Clinic Frankfurt" },
+      "10": { id: "DOC-BER-01", name: "Partner Clinic Berlin" }
+    };
+    const logs = [];
+
+    function redact(text) {
+      return text
+        .replace(/\b[A-Z0-9]{9,12}\b/g, "[ID_REDACTED]")
+        .replace(/(\+49|0)\s*[0-9\s-]{6,}/g, "[PHONE_REDACTED]")
+        .replace(/\bDE[0-9]{20}\b/g, "[IBAN_REDACTED]");
+    }
+
+    function runSim() {
+      const plz = document.getElementById("plz").value;
+      const status = document.getElementById("status").value;
+      const note = document.getElementById("note").value;
+      const prefix = plz.slice(0, 2);
+
+      const careMode =
+        status === "INITIAL_CONSULT"
+          ? "HYBRID_IN_PERSON_DOCTOR"
+          : status === "PRESCRIPTION_RENEWAL"
+            ? "LOCAL_BOTENDIENST_DELIVERY"
+            : "TELEHEALTH_FOLLOW_UP";
+
+      const result = {
+        postalCode: plz,
+        medicalStatus: status,
+        careMode,
+        matchedPartner: partners[prefix] || null,
+        hubspotProperty: status === "INITIAL_CONSULT" ? "in_person_required" : "botendienst_eligible",
+        redactedNote: redact(note)
+      };
+
+      document.getElementById("out").textContent = JSON.stringify(result, null, 2);
+      logs.unshift(`${new Date().toISOString()} | PLZ=${plz} | ${status} -> ${careMode}`);
+      document.getElementById("log").textContent = logs.join("\n");
+    }
+
+    document.getElementById("run").addEventListener("click", runSim);
+    runSim();
+  </script>
+</body>
+</html>
