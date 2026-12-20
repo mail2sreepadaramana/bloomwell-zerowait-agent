@@ -6,8 +6,12 @@
   "type": "module",
   "scripts": {
     "start": "node preFlightAgent.ts",
-    "test": "node --test preFlightAgent.test.ts"
+    "test": "node --test preFlightAgent.test.ts",
+    "build": "npx esbuild piiMasker.ts preFlightAgent.ts hybridCareRouter.ts pharmacyFailover.ts dTrustHandoffMonitor.ts --bundle --format=esm --outdir=docs/assets/core"
   },
   "author": "Ramana Chary Sreepada <sripada.ramanachary@gmail.com>",
-  "license": "MIT"
+  "license": "MIT",
+  "devDependencies": {
+    "esbuild": "^0.28.2"
+  }
 }

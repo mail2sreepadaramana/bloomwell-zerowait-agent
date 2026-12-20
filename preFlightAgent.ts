@@ -13,6 +13,19 @@ export type ActionRoute =
   | 'PROACTIVE_SLA_NOTICE'
   | 'FINANCE_OPS_TRIAGE';
 
+export type IdentityVerificationStatus =
+  | 'VERIFIED'
+  | 'NOT_VERIFIED'
+  | 'PENDING_REVIEW'
+  | 'SERVICE_UNAVAILABLE';
+
+const VALID_IDENTITY_STATUSES = new Set<IdentityVerificationStatus>([
+  'VERIFIED',
+  'NOT_VERIFIED',
+  'PENDING_REVIEW',
+  'SERVICE_UNAVAILABLE',
+]);
+
 export interface IncomingTicket {
   ticketId: string;
   type: RequestType;
@@ -25,6 +38,8 @@ export interface IncomingTicket {
   orderTimestampIso?: string;
   shippingTier?: 'STANDARD' | 'DHL_EXPRESS';
   paymentReferenceMismatch?: boolean;
+  identityVerificationStatus?: IdentityVerificationStatus;
+  nowIso?: string;
 }
 
 export interface AgentDecision {
@@ -65,25 +80,39 @@ export function isAfterCutoffOrWeekend(isoTimestamp: string): { delayed: boolean
 
 export function runPreFlightAgent(ticket: IncomingTicket): AgentDecision {
   const { maskedText, redactedTypes } = maskPII(ticket.customerMessage);
-  const now = new Date().toISOString();
+  const parsedNow = ticket.nowIso !== undefined ? new Date(ticket.nowIso) : null;
+  const now = parsedNow && !Number.isNaN(parsedNow.getTime()) ? parsedNow.toISOString() : new Date().toISOString();
 
   if (ticket.type === 'IDENTITY_VERIFICATION') {
     const issues: string[] = [];
-    if ((ticket.documentBlurScore ?? 0) > 0.6) {
+    const score = ticket.documentBlurScore;
+    const validBlur = typeof score === 'number' && Number.isFinite(score) && score >= 0 && score <= 1;
+    if (!validBlur) {
+      issues.push('Missing or invalid document blur score (expected finite number between 0 and 1)');
+    } else if (score > 0.6) {
       issues.push('ID photo is blurry');
     }
     if (ticket.missingFields && ticket.missingFields.length > 0) {
       issues.push(`Missing fields: ${ticket.missingFields.join(', ')}`);
     }
 
+    const rawStatus = ticket.identityVerificationStatus as unknown;
+    const status: IdentityVerificationStatus | 'UNKNOWN' =
+      typeof rawStatus === 'string' && VALID_IDENTITY_STATUSES.has(rawStatus as IdentityVerificationStatus)
+        ? (rawStatus as IdentityVerificationStatus)
+        : 'UNKNOWN';
+
     if (issues.length > 0) {
+      const dupNote = ticket.isDuplicateAccount
+        ? ' Duplicate profile match also flagged for manual DSGVO review.'
+        : '';
       return {
         ticketId: ticket.ticketId,
         route: 'INSTANT_USER_FEEDBACK',
         confidence: 0.96,
-        summaryForOps: `Blocked before human queue. Issues: ${issues.join('; ')}. Context: "${maskedText}"`,
+        summaryForOps: `Blocked before human queue. Quality issues: ${issues.join('; ')}. Verification status: ${status}.${dupNote} Context: "${maskedText}"`,
         redactedPII: redactedTypes,
-        userReply: `We checked your submission instantly. Please re-upload after fixing: ${issues.join(' and ')}. This avoids a multi-day review wait.`,
+        userReply: `We could not confirm your document quality checks passed. Please re-upload after resolving: ${issues.join(' and ')}.`,
         processedAt: now,
       };
     }
@@ -93,14 +122,44 @@ export function runPreFlightAgent(ticket: IncomingTicket): AgentDecision {
         ticketId: ticket.ticketId,
         route: 'HUMAN_REVIEW_SLACK_JIRA',
         confidence: 0.88,
-        summaryForOps: `Possible duplicate identity detected. Needs manual DSGVO-compliant merge check. Context: "${maskedText}"`,
+        summaryForOps: `Possible duplicate identity detected after document quality checks. Verification status: ${status}. Needs manual DSGVO-compliant merge check. Context: "${maskedText}"`,
         redactedPII: redactedTypes,
-        userReply: 'Your documents passed quality checks and are routed for a quick final check due to an existing profile match.',
+        userReply: 'Your documents passed quality checks, but your submission is held for manual review due to an existing profile match. Identity verification is not yet complete.',
         slackChannel: '#ops-verification-alerts',
         jiraPriority: 'High',
         processedAt: now,
       };
     }
+
+    if (status === 'VERIFIED') {
+      return {
+        ticketId: ticket.ticketId,
+        route: 'INSTANT_USER_FEEDBACK',
+        confidence: 0.97,
+        summaryForOps: `Document quality checks passed and explicit VERIFIED status recorded (no external provider simulated). Context: "${maskedText}"`,
+        redactedPII: redactedTypes,
+        userReply: 'Your documents passed quality checks and your submitted verification status is recorded as VERIFIED.',
+        processedAt: now,
+      };
+    }
+
+    const unavail = status === 'SERVICE_UNAVAILABLE' || status === 'UNKNOWN';
+    return {
+      ticketId: ticket.ticketId,
+      route: 'HUMAN_REVIEW_SLACK_JIRA',
+      confidence: unavail ? 0.75 : 0.85,
+      summaryForOps: `Document quality checks passed, but identity verification is not VERIFIED (status: ${status}). Routed to human review. Context: "${maskedText}"`,
+      redactedPII: redactedTypes,
+      userReply:
+        status === 'SERVICE_UNAVAILABLE'
+          ? 'Your documents passed quality checks, but verification is currently unavailable. Your submission is queued for manual review.'
+          : status === 'PENDING_REVIEW'
+            ? 'Your documents passed quality checks and your verification is pending review.'
+            : 'Your documents passed quality checks, but identity verification is not complete. A reviewer will follow up.',
+      slackChannel: '#ops-verification-alerts',
+      jiraPriority: unavail ? 'High' : 'Medium',
+      processedAt: now,
+    };
   }
 
   if (ticket.type === 'EXPRESS_SLA_CHECK' && ticket.shippingTier === 'DHL_EXPRESS' && ticket.orderTimestampIso) {
@@ -173,7 +232,7 @@ export function runPreFlightAgent(ticket: IncomingTicket): AgentDecision {
   };
 }
 
-if (import.meta.url === `file://${process.argv[1].replace(/\\/g, '/')}`) {
+if (typeof process !== "undefined" && process.argv?.[1] && import.meta.url === `file://${process.argv[1].replace(/\\/g, '/')}`) {
   const sampleTickets: IncomingTicket[] = [
     {
       ticketId: 'BW-101',
